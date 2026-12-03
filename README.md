@@ -20,7 +20,7 @@ Hetzner example and host-local verification steps.
 
 ## Setup
 
-1. Install DevClocked auth with `npx devclocked setup` or `devclocked login`
+1. Install DevClocked auth with `npx -y @devclocked/cli@latest setup` or `devclocked login`
 2. Restart Codex after this repo's marketplace file is present at `.agents/plugins/marketplace.json`
 3. In Codex, open the plugin directory, choose `DevClocked Local Plugins`, and install `DevClocked`
 4. Install the plugin-managed Codex hooks:
@@ -52,7 +52,7 @@ For runtime tracking, the plugin owns installation into the official Codex hooks
 
 ## Remote stream names
 
-Codex hooks include the thread ID but not its user-facing name. On the remote host, the plugin reads only the matching row from Codex's local `state_*.sqlite` database and sends `Thread.name` as the DevClocked stream title. It does not read turn content or prompts. A named sub-agent can fall back to `agentRole` and `agentNickname`.
+Codex hooks include the thread ID but not its user-facing name. On the remote host, the plugin reads the matching row from Codex's local `state_*.sqlite` database and sends `Thread.name` as the DevClocked stream title. A named sub-agent can fall back to `agentRole` and `agentNickname`. It never reads turn content, tool output, or the agent's replies. For titles it reads prompt text in exactly one case, step 5 below, and only with the opt-in that step describes.
 
 The title order is:
 
@@ -60,7 +60,14 @@ The title order is:
 2. Codex sub-agent role
 3. Codex sub-agent nickname
 4. The T3 Code or Demuxx thread title stored on the same remote host
-5. DevClocked's shortened Codex thread ID fallback
+5. The thread's first user prompt, read from its rollout file (opt-in only)
+6. DevClocked's shortened Codex thread ID fallback
+
+Step 5 is the only step that reads prompt text, and it is off unless
+`track_session_titles` is literally `true` in `~/.config/devclocked/daemon-config.json`
+or `DEVCLOCKED_TRACK_SESSION_TITLES=1` is set. Codex's own wrapper blocks
+(plugin lists, AGENTS.md, environment context) are skipped whole, and the title
+is the first line of the first surviving part, capped at 60 characters.
 
 `DEVCLOCKED_TRACK_SESSION_TITLES=0` disables all title collection on that host.
 
@@ -114,6 +121,11 @@ path under `~/.codex/sessions` before reading it. The plugin does not keep the
 path in its queue or logs. The CLI reads the transcript locally and sends only
 agent-run metadata. It does not send prompts, responses, commands, or file
 contents.
+
+A `UserPromptSubmit` tick carries `human_presence: true` unless the prompt's raw
+text starts with the Demuxx agent tag `[demuxx:auto v1`, optionally after
+`Ultrathink:`. The hook makes this check in process and queues only the boolean
+result, never the prompt text.
 
 ## Debugging
 

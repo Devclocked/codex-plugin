@@ -2,6 +2,7 @@
 
 const path = require('path');
 const { createPluginRuntime } = require('../runtime/core');
+const codexFirstPrompt = require('./codexFirstPrompt');
 const codexThreadNames = require('./codexThreadNames');
 const shellThreadNames = require('../runtime/shellThreadNames');
 
@@ -10,6 +11,16 @@ const runtime = createPluginRuntime({
   source: 'codex-plugin',
   shipperPath: path.join(__dirname, 'ship.js'),
 });
+
+// Demuxx puts this tag on the first line of every message it sends for an
+// agent. Matched on the raw prompt: leading whitespace means a person typed it.
+const AGENT_SENT_PROMPT = /^(?:Ultrathink:\s*)?\[demuxx:auto v1[ \]]/;
+
+// Runs in the hook process: the prompt text is stripped before the envelope is
+// written (DEV-715), so only this boolean reaches the shipper.
+function isAgentSentPrompt(prompt) {
+  return typeof prompt === 'string' && AGENT_SENT_PROMPT.test(prompt);
+}
 
 function normalizedToolName(input) {
   return (
@@ -120,13 +131,15 @@ function tickInstant(input, envelope) {
 }
 
 // Hooks carry a thread id but no user-facing title. Resolve Codex's persisted
-// Thread.name first, then fall back to the controlling shell's title. Codex is
-// checked on every hook so `/rename` reaches the next tick immediately. The
-// shell fallback keeps its existing one-minute cache because that query walks
-// a much larger orchestration store.
+// Thread.name first, then fall back to the controlling shell's title, then to
+// the thread's first prompt (DEV-1260). Codex is checked on every hook so
+// `/rename` reaches the next tick immediately. The two fallbacks keep a
+// one-minute cache: the shell query walks a much larger orchestration store,
+// and the prompt lookup has to find the rollout file on disk.
 const SHELL_TITLE_TTL_MS = 60_000;
 let codexTitleResolver = (threadId) => codexThreadNames.lookupThread(threadId);
 let shellTitleResolver = (threadId) => shellThreadNames.lookupCodexThread(threadId);
+let promptTitleResolver = (threadId) => codexFirstPrompt.lookupThreadPrompt(threadId);
 
 function codexTitleFor(stream) {
   const threadId = stream.rootStreamId;
@@ -163,8 +176,33 @@ function shellTitleFor(stream) {
   return hit;
 }
 
+// Last resort: the user's own first prompt. Its consent gate is stricter than
+// the shell one and defaults to OFF (DEV-1260).
+function promptTitleFor(stream) {
+  const threadId = stream.rootStreamId;
+  if (!threadId || threadId === 'unknown') return null;
+  if (!codexFirstPrompt.promptTitlesEnabled()) return null;
+
+  const state = runtime.getStreamState(threadId) || {};
+  const cached = state.prompt_title;
+  const nowMs = Date.now();
+  if (cached && typeof cached.checked_at === 'number' && nowMs - cached.checked_at < SHELL_TITLE_TTL_MS) {
+    return cached.title ? { title: cached.title, source: cached.source } : null;
+  }
+
+  let hit = null;
+  try {
+    hit = promptTitleResolver(threadId) || null;
+  } catch {
+    hit = null;
+  }
+  state.prompt_title = { title: hit?.title || null, source: hit?.source || null, checked_at: nowMs };
+  runtime.saveStreamState(threadId, state);
+  return hit;
+}
+
 function streamTitleFor(stream) {
-  return codexTitleFor(stream) || shellTitleFor(stream);
+  return codexTitleFor(stream) || shellTitleFor(stream) || promptTitleFor(stream);
 }
 
 function buildTrackTickRequest(hookEvent, input, stream, repo, gitContext, envelope) {
@@ -223,7 +261,9 @@ function buildTrackTickRequest(hookEvent, input, stream, repo, gitContext, envel
       // A submitted prompt is the one hook that proves a human is at the keyboard;
       // ingest counts it as human time only when this flag is set (DEV-1258).
       // Boolean only: prompt text never leaves the machine.
-      ...(hookEvent === 'UserPromptSubmit' ? { human_presence: true } : {}),
+      ...(hookEvent === 'UserPromptSubmit' && input.devclocked_capture?.synthetic_prompt !== true
+        ? { human_presence: true }
+        : {}),
       ai_tool: {
         tool: 'codex-cli',
         activity_type: activity.activity_type,
@@ -271,15 +311,22 @@ function setShellTitleResolver(resolver) {
   shellTitleResolver = resolver;
 }
 
+function setPromptTitleResolver(resolver) {
+  promptTitleResolver = resolver;
+}
+
 module.exports = {
   ...runtime,
   buildTrackTickRequest,
   classifyActivity,
   codexTitleFor,
+  isAgentSentPrompt,
   normalizedToolName,
+  promptTitleFor,
   resolveRepo,
   resolveStream,
   setCodexTitleResolver,
+  setPromptTitleResolver,
   setShellTitleResolver,
   shellTitleFor,
   streamTitleFor,

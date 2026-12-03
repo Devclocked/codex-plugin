@@ -367,6 +367,37 @@ test('Codex names are refreshed on every hook so a rename is not stale', () => {
   }
 });
 
+test('the first prompt is the last title fallback, and only with the opt-in (DEV-1260)', () => {
+  runtimeModule.setCodexTitleResolver(() => null);
+  runtimeModule.setShellTitleResolver(() => null);
+  runtimeModule.setPromptTitleResolver(() => ({ title: 'Rename the billing cron job', source: 'first_prompt' }));
+  try {
+    // Opted out by default: the temp HOME has no daemon-config.json.
+    const quietInput = { ...SHELL_INPUT, thread_id: 'thread-prompt-off' };
+    const quiet = buildTrackTickRequest('UserPromptSubmit', quietInput, resolveStream('UserPromptSubmit', quietInput), SHELL_REPO, SHELL_NO_GIT);
+    assert.equal(quiet.ticks[0].activity_context.ai_tool.stream_title, undefined);
+    assert.ok(!JSON.stringify(quiet).includes('Rename the billing cron job'));
+
+    process.env.DEVCLOCKED_TRACK_SESSION_TITLES = '1';
+    const namedInput = { ...SHELL_INPUT, thread_id: 'thread-prompt-on' };
+    const named = buildTrackTickRequest('UserPromptSubmit', namedInput, resolveStream('UserPromptSubmit', namedInput), SHELL_REPO, SHELL_NO_GIT);
+    const aiTool = named.ticks[0].activity_context.ai_tool;
+    assert.equal(aiTool.stream_title, 'Rename the billing cron job');
+    assert.equal(aiTool.stream_title_source, 'first_prompt');
+
+    // A shell title still outranks it.
+    runtimeModule.setShellTitleResolver(() => ({ title: 'Shell fallback', source: 't3code' }));
+    const shellInput = { ...SHELL_INPUT, thread_id: 'thread-prompt-outranked' };
+    const shellNamed = buildTrackTickRequest('UserPromptSubmit', shellInput, resolveStream('UserPromptSubmit', shellInput), SHELL_REPO, SHELL_NO_GIT);
+    assert.equal(shellNamed.ticks[0].activity_context.ai_tool.stream_title, 'Shell fallback');
+  } finally {
+    delete process.env.DEVCLOCKED_TRACK_SESSION_TITLES;
+    runtimeModule.setCodexTitleResolver(() => null);
+    runtimeModule.setShellTitleResolver(() => null);
+    runtimeModule.setPromptTitleResolver(() => null);
+  }
+});
+
 test('all thread names stay on the host when DEVCLOCKED_TRACK_SESSION_TITLES=0', () => {
   process.env.DEVCLOCKED_TRACK_SESSION_TITLES = '0';
   runtimeModule.setCodexTitleResolver(() => ({ title: 'Should not ship', source: 'codex' }));
@@ -403,4 +434,69 @@ test('UserPromptSubmit stamps human_presence and nothing else does (DEV-1258)', 
     noGit
   );
   assert.equal('human_presence' in tool.ticks[0].activity_context, false);
+});
+
+const DEMUXX_AGENT_PROMPTS = [
+  '[demuxx:auto v1 kind=thread]\nrun the migration',
+  '[demuxx:auto v1 kind=schedule]\nnightly sweep',
+  '[demuxx:auto v1 kind=system]\nresume',
+  'Ultrathink: [demuxx:auto v1 kind=thread]\nbody',
+  'Ultrathink:[demuxx:auto v1 kind=thread]',
+  '[demuxx:auto v1]',
+];
+const DEMUXX_HUMAN_PROMPTS = [
+  'fix the login bug',
+  'please look at [demuxx:auto v1 kind=thread]',
+  '\n[demuxx:auto v1 kind=thread]',
+  '  [demuxx:auto v1 kind=thread]',
+  '/hello [demuxx:auto v1 kind=thread]',
+  '$skill [demuxx:auto v1 kind=thread]',
+  '[demuxx:auto v2 kind=thread]',
+  '[demuxx:autox v1]',
+  '[demuxx:auto v10]',
+];
+
+test('isAgentSentPrompt flags Demuxx agent-sent prompts only at the raw start (DEV-1424)', () => {
+  const { isAgentSentPrompt } = runtimeModule;
+  for (const prompt of DEMUXX_AGENT_PROMPTS) assert.equal(isAgentSentPrompt(prompt), true, prompt);
+  for (const prompt of DEMUXX_HUMAN_PROMPTS) assert.equal(isAgentSentPrompt(prompt), false, prompt);
+  assert.equal(isAgentSentPrompt(undefined), false);
+  assert.equal(isAgentSentPrompt(null), false);
+  assert.equal(isAgentSentPrompt(['[demuxx:auto v1]']), false);
+});
+
+test('a Demuxx agent-sent prompt ships the same tick minus human_presence (DEV-1424)', () => {
+  const { isAgentSentPrompt } = runtimeModule;
+  const stream = resolveStream('UserPromptSubmit', { thread_id: 'thread-demuxx', turn_id: 'turn-1' });
+  const repo = { branch: 'main', repo_name: 'example' };
+  const noGit = { repoUrl: null, repoFullName: null, workspaceFingerprint: null };
+  const build = (capture) => buildTrackTickRequest(
+    'UserPromptSubmit',
+    {
+      thread_id: 'thread-demuxx',
+      turn_id: 'turn-1',
+      cwd: '/tmp',
+      timestamp: '2026-11-30T10:00:00.000Z',
+      ...(capture ? { devclocked_capture: capture } : {}),
+    },
+    stream,
+    repo,
+    noGit
+  );
+  const fromPrompt = (prompt) => build({ synthetic_prompt: isAgentSentPrompt(prompt) });
+
+  for (const prompt of DEMUXX_HUMAN_PROMPTS) {
+    assert.equal(fromPrompt(prompt).ticks[0].activity_context.human_presence, true, prompt);
+  }
+  // Envelopes queued before track.js stamped the capture keep the old behaviour.
+  assert.equal(build(undefined).ticks[0].activity_context.human_presence, true);
+  assert.equal(build({}).ticks[0].activity_context.human_presence, true);
+
+  const typed = fromPrompt('fix the login bug');
+  delete typed.ticks[0].activity_context.human_presence;
+  for (const prompt of DEMUXX_AGENT_PROMPTS) {
+    const tagged = fromPrompt(prompt);
+    assert.equal('human_presence' in tagged.ticks[0].activity_context, false, prompt);
+    assert.deepEqual(tagged, typed, prompt);
+  }
 });
